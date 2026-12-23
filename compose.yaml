@@ -1,0 +1,76 @@
+name: web-scraper-dashboard
+x-service: &service
+  image: pricepilot-web:local
+  pull_policy: never
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql+psycopg://pilot:${POSTGRES_PASSWORD:?Copy .env.example to .env}@db/pilot
+    REDIS_URL: redis://redis:6379/0
+    DEMO_ORIGIN: http://store:8181
+  depends_on: &ready
+    db: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  restart: unless-stopped
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pilot
+      POSTGRES_DB: pilot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: [data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD","pg_isready","-U","pilot"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  setup:
+    <<: *service
+    build: {context: ., target: web}
+    command: sh -c 'alembic upgrade head && python -m app.seed'
+    restart: "no"
+  api:
+    <<: *service
+    ports: ["127.0.0.1:8180:8180"]
+    depends_on:
+      <<: *ready
+      setup: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request;urllib.request.urlopen('http://localhost:8180/api/health')"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+  store:
+    image: pricepilot-web:local
+    pull_policy: never
+    command: uvicorn app.store:app --host 0.0.0.0 --port 8181
+    ports: ["127.0.0.1:8181:8181"]
+    restart: unless-stopped
+  worker:
+    <<: *service
+    build: {context: ., target: worker}
+    image: pricepilot-worker:local
+    volumes: [./secrets:/run/secrets:ro]
+    init: true
+    shm_size: 512mb
+    depends_on:
+      <<: *ready
+      api: {condition: service_healthy}
+      store: {condition: service_started}
+  beat:
+    <<: *service
+    command: celery -A app.tasks:celery beat -l INFO -s /tmp/beat
+    depends_on:
+      <<: *ready
+      api: {condition: service_healthy}
+volumes:
+  data:
